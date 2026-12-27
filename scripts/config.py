@@ -3,21 +3,8 @@ import inflect
 
 ROOT = Path(__file__).resolve().parent.parent
 
-DATA = ROOT / "data"
-
-PROCESSED = DATA / "processed"
-
-DATABASE_TAXON = DATA / "Taxon.tsv"
-DATABASE_NAMES = DATA / "VernacularName.tsv"
-DATABASE_SPECIES_PROFILE = DATA / "SpeciesProfile.tsv"
-
-CACHE = DATA / "cache"
-
-TAXA_EMBEDDINGS = CACHE / "taxa_embeddings.pt"
-
-RANKS = ["kingdom", "phylum", "class", "order", "family", "genus", "species"]
-LANGUAGE = {"eng"}
-STATUS = {"accepted", "provisionally accepted"}
+COL = ROOT / "data" / "col"
+DB = ROOT / "data" / "db"
 
 OMITTED_PHYLUM = {
     # animalia

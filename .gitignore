@@ -2,7 +2,8 @@
 .vscode/
 
 # Database files
-data/
+col/
+db/
 
 # Cache
 cache/
