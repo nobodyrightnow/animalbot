@@ -25,8 +25,12 @@ def load_model():
     model.eval() # put the model into evaluation mode -- not training
 
     print("Done!")
+    
+    # Point model towards GPU
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    model = model.to(device)
 
-    return model, preprocess, tokenizer
+    return model, preprocess, tokenizer, device
 
 
 def get_text_features(rank: str, model, tokenizer, device, taxa):
@@ -240,17 +244,8 @@ def print_results(similarities, taxa):
 
 
 
-def analyze_image(image):
-    # execution
-    model, preprocess, tokenizer = load_model()
-
-    # Point model towards GPU
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    model = model.to(device)
-
-    rank = "species"
-
-    with open(PROCESSED / f"{rank}.json", "r", encoding="utf-8") as f:
+def analyze_image(image, model, preprocess, tokenizer, device):
+    with open(PROCESSED / "test.json", "r", encoding="utf-8") as f:
         taxa = json.load(f)
 
     image_features = get_image_features(image, model, preprocess, device)
