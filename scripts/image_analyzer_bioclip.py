@@ -1,24 +1,15 @@
 import torch # make sure to have a cuda version of torch
 import open_clip
 from PIL import Image
-import json
-from tqdm import tqdm
-import time
 from io import BytesIO
-from config import (
-    CACHE,
-    PROCESSED,
-    PROMPT_TEMPLATES,
-    article
-)
-
-EMBEDDING_CACHE = {}
-
-# Make sure cache directory exists
-CACHE.mkdir(exist_ok=True)
+import sqlite3
+from config import article, DB, DB_NAME, PROMPT_VARIANT, MODEL_ID
+import hashlib
+import numpy as np
 
 def load_model():
     print("Setting up model...")
+    
     # Set up BioCLIP model
     model, _, preprocess = open_clip.create_model_and_transforms("hf-hub:imageomics/bioclip") # ignore training pipeline, get model and image preprocessor
     tokenizer = open_clip.get_tokenizer("hf-hub:imageomics/bioclip") # open the tokenizer to convert species data from text to tokens
@@ -31,142 +22,6 @@ def load_model():
     model = model.to(device)
 
     return model, preprocess, tokenizer, device
-
-
-def get_text_features(rank: str, model, tokenizer, device, taxa):
-    TAXA_BATCH = 1024 # how many taxa to generate prompts for at once
-    PROMPT_BATCH = 1024 # how many prompts to convert to embeddings at once
-
-    embeddings_file = CACHE / f"{rank}.pt" # where to load from/save to
-
-    # return already-loaded embeddings
-    if rank in EMBEDDING_CACHE:
-        return EMBEDDING_CACHE[rank]
-    # check if embeddings are cached
-    if embeddings_file.exists(): # load if so
-        print("Loading cached embeddings...")
-        text_features = torch.load(embeddings_file, map_location="cpu")
-        print("Loaded!")
-
-        EMBEDDING_CACHE[rank] = text_features["embeddings"]
-        return EMBEDDING_CACHE[rank]
-
-    # generate embeddings if not cached
-    text_features = [] # to store prompt embeddings for each taxon
-
-    print("Generating text features...")
-
-    with torch.inference_mode(): # open in inference mode for fastest results
-        # loop through the whole taxa file, incrementing by TAXA_BATCH
-        for chunk_start in tqdm(range(0, len(taxa), TAXA_BATCH), desc=f"{rank}"):
-            chunk_start_time = time.perf_counter()
-            chunk = taxa[chunk_start:chunk_start + TAXA_BATCH] # slice taxa data to get chunk
-
-            # build prompts for every species in this chunk
-            all_prompts = [] # store all prompts for later conversion
-            prompt_counts = [] # store how many prompts each taxon has (can be less if no common name)
-            # loop through the taxa
-            prompt_start = time.perf_counter()
-            for taxon in chunk:
-                # build prompts
-                prompts = []
-
-                # use common prompts for both scientificName and commonName for species
-                if (rank == "species"):
-                    for func in PROMPT_TEMPLATES["common_and_species"]:
-                        # one of each common prompt using scientificName
-                        prompts.append(func(taxon["scientificName"]))
-                        if taxon["commonName"]:
-                            # one of each common prompt using commonName, if applicable
-                            prompts.append(func(taxon["commonName"]))
-                else:
-                    for func in PROMPT_TEMPLATES["scientific_NON_SPECIES"]:
-                        # one of each scientific prompt using scientificName
-                        prompts.append(func(rank, taxon["scientificName"]))
-                    # one of each common prompt using commonName, if applicable
-                    if taxon["commonName"]:
-                        for func in PROMPT_TEMPLATES["common_and_species"]:
-                            prompts.append(func(taxon["commonName"]))
-
-                # stores prompts and prompt counts
-                prompt_counts.append(len(prompts))
-                all_prompts.extend(prompts)
-
-            prompt_time = time.perf_counter() - prompt_start
-
-            # convert prompts to embeddings
-            prompt_embeddings = []
-            encode_start = time.perf_counter()
-            # loop through all prompts, incrementing by PROMPT_BATCH
-            for i in tqdm(range(0, len(all_prompts), PROMPT_BATCH), desc="Encoding", leave=False):
-                batch = all_prompts[i: i + PROMPT_BATCH] # batch is made from a slice of the prompts array
-
-                tokens = tokenizer(batch).to(device) # convert batches to tokens on GPU
-
-                embeddings = model.encode_text(tokens) # convert the tokens to embeddings
-
-                # normalize embeddings across their length; means comparisons will use direction, not magnitude -- also keep dimensions is needed for division
-                embeddings /= embeddings.norm(dim=-1, keepdim=True) # keepdim=True indicates to match every element in that row with that number, allowing them to be divided element-wise
-
-                # append the embeddings to an array
-                prompt_embeddings.append(embeddings)
-
-                # free up memory
-                del tokens
-                del embeddings
-
-            torch.cuda.synchronize()
-            encode_time = time.perf_counter() - encode_start
-
-            # join tensors end to end as new rows to allow for slicing
-            prompt_embeddings = torch.cat(prompt_embeddings, dim=0)
-
-            average_start = time.perf_counter()
-            # average embeddings per taxon using prompt_counts
-            start = 0
-
-            for count in prompt_counts:
-                # the start to start+count is one taxon
-                emb = prompt_embeddings[start:start+count]
-
-                # average each taxon's prompts across the row and then normalize the result
-                emb = emb.mean(dim=0)
-                emb /= emb.norm()
-
-                text_features.append(emb.cpu()) # move the embeddings back to RAM to free up GPU memory (also CPU tensors are easier to save!)
-
-                start += count
-
-            # free up memory
-            del prompt_embeddings
-
-            average_time = time.perf_counter() - average_start
-            chunk_time = time.perf_counter() - chunk_start_time
-
-            print(
-                f"Chunk: {chunk_time:.2f}s | "
-                f"Prompts: {prompt_time:.2f}s | "
-                f"Encode: {encode_time:.2f}s | "
-                f"Average: {average_time:.2f}s | "
-                f"{len(chunk)} taxa | "
-                f"{len(all_prompts)} prompts"
-            )
-
-    text_features = torch.stack(text_features) # join tensors together with a new dimension to represent the separation of taxa
-
-
-    # Save to cache (generation is expensive!)
-    print("Saving...")
-    torch.save(
-        {
-            "embeddings": text_features,
-            "taxa": taxa,
-        }, embeddings_file)
-    print("Saved!")
-
-    EMBEDDING_CACHE[rank] = text_features
-    return text_features
-
 
 def get_image_features(image_bytes, model, preprocess, device):
     print("Preprocessing image...")
@@ -188,14 +43,64 @@ def get_image_features(image_bytes, model, preprocess, device):
 
     print("Done!")
 
-    image_features = image_features.cpu() # send image features back to RAM to free up GPU memory (also CPU tensors are easier to save!)
+    image_features = image_features.cpu() # send image features back to RAM to free up GPU memory
 
     return image_features
+
+
+def get_database_features(device):
+    with sqlite3.connect(DB / DB_NAME) as conn:
+        rows = conn.execute(
+            """
+            WITH RankedNames AS (
+                SELECT *,
+                ROW_NUMBER() OVER (
+                    PARTITION BY taxonID
+                    ORDER BY rowid
+                ) AS rn
+                FROM Vernacular
+            )
+            
+            SELECT t.scientificName, RankedNames.name, e.vector
+            FROM Taxa t
+            LEFT JOIN RankedNames
+                ON t.taxonID = RankedNames.taxonID
+                AND RankedNames.rn = 1
+            LEFT JOIN Embeddings e
+                ON t.taxonID = e.taxonID
+            WHERE t.includeAsChoice = 1
+            AND e.modelID = ?
+            AND e.promptVariant = ?
+            """,
+            (MODEL_ID, PROMPT_VARIANT)
+        ).fetchall()
+        
+        taxa = []
+        embeddings = []
+        
+        for sName, cName, emb in rows:
+            taxa.append({
+                "commonName": cName,
+                "scientificName": sName
+            })
+        
+            vector = np.frombuffer(emb, dtype=np.float32).copy()
+            embeddings.append(vector)
+    
+    text_features = torch.tensor(
+        np.array(embeddings),
+        dtype=torch.float32
+    )
+    
+    # Normalise embeddings
+    text_features /= text_features.norm(dim=-1, keepdim=True)
+    
+    return text_features.to(device), taxa
+
 
 def compare_features(image_features, text_features, device):
     # Send image features and text features to GPU to perform comparison
     image_features = image_features.to(device)
-    text_features = text_features.to(device)
 
     print("Comparing embeddings...")
 
@@ -244,12 +149,8 @@ def print_results(similarities, taxa):
 
 
 
-def analyze_image(image, model, preprocess, tokenizer, device):
-    with open(PROCESSED / "test.json", "r", encoding="utf-8") as f:
-        taxa = json.load(f)
-
+def analyze_image(image, model, preprocess, device, text_features, taxa):
     image_features = get_image_features(image, model, preprocess, device)
-    text_features = get_text_features(rank, model, tokenizer, device, taxa)
 
     similarities = compare_features(image_features, text_features, device)
 

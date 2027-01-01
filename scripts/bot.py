@@ -1,12 +1,13 @@
 import discord
 from dotenv import load_dotenv # for loading discord token from .env file
 import os
-from image_analyzer_bioclip import load_model, analyze_image
+from image_analyzer_bioclip import load_model, get_database_features, analyze_image
 import asyncio
 
 
 # Load the model and other objects for image identification
-model, preprocess, tokenizer, device = load_model()
+model, preprocess, _, device = load_model()
+text_features, taxa = get_database_features(device)
 
 # Load discord token
 load_dotenv()
@@ -50,7 +51,7 @@ async def on_message(message):
 
         # show typing indicator while analyzing image
         async with message.channel.typing():
-            result = await asyncio.to_thread(analyze_image, image)
+            result = await asyncio.to_thread(analyze_image, image, model, preprocess, device, text_features, taxa)
 
         await message.reply(result)
 
